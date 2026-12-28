@@ -153,11 +153,28 @@ _DEFAULTS = {
 
     "lookback_days": 21,
     "mention": "",
+
+    # --- Anomaly detection (see anomaly.py) ---
+    # A line item is anomalous when today beats its previous-6-day average by BOTH
+    # the absolute and the percentage floor, and clears `anomaly_sigma` standard
+    # deviations of its own recent noise. Bucket totals (GCP / AWS / Maps / Data
+    # and Tools) get their own, lower percentage floor. Amounts are in the
+    # reporting currency.
+    "anomaly_min_abs": 10000.0,
+    "anomaly_min_pct": 50.0,
+    "anomaly_bucket_min_abs": 25000.0,
+    "anomaly_bucket_min_pct": 25.0,
+    "anomaly_sigma": 2.0,
 }
 
 _CAST = {
     "usd_inr_rate": float,
     "lookback_days": int,
+    "anomaly_min_abs": float,
+    "anomaly_min_pct": float,
+    "anomaly_bucket_min_abs": float,
+    "anomaly_bucket_min_pct": float,
+    "anomaly_sigma": float,
     "clickhouse_port": int,
     "cost_ch_port": int,
     "projection_days": int,

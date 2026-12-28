@@ -18,7 +18,9 @@ from pathlib import Path
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
+import anomaly
 import collect
+import digest
 import image_render
 import money
 
@@ -159,12 +161,16 @@ def _cloud_order(report: dict) -> list[str]:
     return [c for c, _ in sorted(totals.items(), key=lambda kv: kv[1], reverse=True)]
 
 
-def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
+def build_root_blocks(cfg: dict, report: dict,
+                      merge_data_tools: bool = False) -> tuple[list[dict], list[dict]]:
     """Thread root: one line per cloud family, its spend, and its monthly budget.
 
     The root answers only "how much, and is that within budget". Every breakdown
     lives in the thread, so the channel view stays four lines regardless of how
     many accounts exist.
+
+    `merge_data_tools` folds the named vendors (Hyperverge, Exotel) into the single
+    "Data and Tools" line the dashboard uses; the grand total is unaffected.
     """
     d = report["date"]
     t = report["totals"]
@@ -202,10 +208,16 @@ def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
                         budgets.get(cloud), inv_by_cloud.get(cloud, 0.0)))
     if maps_total:
         entries.append(("Maps Total", maps_total, (budgets.get("GMP") or None), maps_inv))
-    for c in ("VENDOR", "EXOTEL"):
-        if named_totals[c]:
-            entries.append((f"{named_labels[c]} Total", named_totals[c],
-                            (budgets.get(c) or None), named_inv[c]))
+    if merge_data_tools:
+        if any(named_totals.values()):
+            entries.append(("Data and Tools", sum(named_totals.values()),
+                            (sum(budgets.get(c) or 0 for c in named_totals) or None),
+                            sum(named_inv.values())))
+    else:
+        for c in ("VENDOR", "EXOTEL"):
+            if named_totals[c]:
+                entries.append((f"{named_labels[c]} Total", named_totals[c],
+                                (budgets.get(c) or None), named_inv[c]))
     named_total = sum(named_totals.values())
     named_budget = sum(budgets.get(c) or 0 for c in ("VENDOR", "EXOTEL"))
     grand = cloud_total + maps_total + named_total
@@ -676,11 +688,21 @@ def _post_blocks(client: WebClient, *, retries: int = 6, **kwargs):
             raise
 
 
+def dashboard_link(cfg: dict, day) -> str:
+    """Executive-cost dashboard pinned to the report day alone, or "" if unset."""
+    base = (cfg.get("control_center_dashboard") or "").strip()
+    return f"{base}?from={day.isoformat()}&to={day.isoformat()}" if base else ""
+
+
 def post(cfg: dict, report: dict, xlsx_path: str) -> None:
-    """The summary card + mentions ARE the root message; every breakdown threads
-    under it, then the workbook. Each image posts as an inline image block in a real
-    message — that yields a reliable message ts to thread under (a raw file upload
-    does not). Works with a channel #name or id."""
+    """Compact daily digest: the budget table as the root, then ONE thread of at
+    most two replies — biggest movers per bucket, and (only when something tripped)
+    the anomaly alert. The per-account breakdowns and the workbook stay in the
+    Xyne report and the Control Center dashboard; the link below goes to the day.
+
+    The root is an inline image block in a real message — that yields a reliable
+    message ts to thread under (a raw file upload does not). Works with a channel
+    #name or id."""
     if not cfg.get("slack_enabled", True):
         log.info("Slack disabled via config — skipping")
         return
@@ -688,18 +710,20 @@ def post(cfg: dict, report: dict, xlsx_path: str) -> None:
     d = report["date"]
     channel = cfg["slack_channel_id"]
     tmp = tempfile.mkdtemp(prefix="cost-img-")
-    images = render_images(cfg, report, tmp)          # summary first
     mention = _mention_text(cfg.get("mention", ""))
+    link = dashboard_link(cfg, d)
 
-    # Upload every image up front to get file ids. Doing them all first lets the
-    # files settle before they're referenced in a block (Slack rejects a just-
-    # uploaded file with `invalid_blocks`); _post_blocks retries for the rest.
-    uploaded = [(name, _upload_id(client, path, name, f"{name}.png"))
-                for name, path in images]
+    # Summary card = header + verdict + totals table, minus the mention row — an
+    # image can't ping anyone, so the mentions ride the message text instead.
+    top_blocks, attachments = build_root_blocks(cfg, report, merge_data_tools=True)
+    card = top_blocks + [b for b in attachments[0]["blocks"]
+                         if b.get("text", {}).get("text") != mention]
+    path = image_render.render(_blocks_to_lines(card), str(Path(tmp) / "summary.png"))
+    summary_id = _upload_id(client, path, "summary", "summary.png")
 
-    # Root: headline + mentions, then the summary card as an inline image block.
     head = f"*Cloud costs — {d.isoformat()}*" + (f"\n{mention}" if mention else "")
-    _, summary_id = uploaded[0]
+    if link:
+        head += f"\n<{link}|Open in Control Center>"
     root = _post_blocks(
         client, channel=channel, text=f"Cloud cost report — {d.isoformat()}",
         blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": head}},
@@ -707,16 +731,11 @@ def post(cfg: dict, report: dict, xlsx_path: str) -> None:
         unfurl_links=False, unfurl_media=False)
     channel, ts = root["channel"], root["ts"]
 
-    # Breakdowns thread under the summary, each as its own image block.
-    for name, fid in uploaded[1:]:
-        _post_blocks(client, channel=channel, thread_ts=ts, text=name,
-                     blocks=[_image_block(fid, name)],
-                     unfurl_links=False, unfurl_media=False)
-
-    # The workbook is the deliverable — allowed to raise rather than be swallowed.
-    client.files_upload_v2(
-        channel=channel, thread_ts=ts, file=xlsx_path,
-        filename=f"{d.isoformat()}-cloud-costs.xlsx",
-        title=f"Cloud costs {d.isoformat()}",
-        initial_comment="Full per-service breakdown, 7 days per account.")
-    log.info("Posted report and workbook to %s", cfg["slack_channel_id"])
+    replies = [digest.movers_message(cfg, report)]
+    found = anomaly.detect(cfg, report)
+    if found:
+        replies.append(digest.anomaly_message(cfg, report, found, mention, link))
+    for text in replies:
+        client.chat_postMessage(channel=channel, thread_ts=ts, text=text,
+                                unfurl_links=False, unfurl_media=False)
+    log.info("Posted digest to %s (%d anomalies)", cfg["slack_channel_id"], len(found))
