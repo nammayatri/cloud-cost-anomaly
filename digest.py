@@ -60,8 +60,8 @@ def movers_message(cfg: dict, report: dict) -> str:
         if not ups and not downs:
             continue
         out.append(f"\n*{bucket}*")
-        out += [_line(cfg, ":small_red_triangle:", m) for m in ups] or ["_no increases_"]
-        out += [_line(cfg, ":small_red_triangle_down:", m) for m in downs] or ["_no decreases_"]
+        out += [_line(cfg, ":red_circle:", m) for m in ups] or ["_no increases_"]
+        out += [_line(cfg, ":large_green_circle:", m) for m in downs] or ["_no decreases_"]
     return "\n".join(out)
 
 
