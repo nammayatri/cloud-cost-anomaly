@@ -27,6 +27,8 @@ import urllib.parse
 import urllib.request
 from datetime import date, timedelta
 
+import exotel_billing
+import fixed_vendors
 import money
 import providers
 import vendor_billing
@@ -45,6 +47,18 @@ _CLOUD_MAP = {
 }
 
 
+def cloud_for(type_: str, cost_head: str) -> str | None:
+    """Inverse of _CLOUD_MAP: the report's cloud key for a stored row's taxonomy.
+
+    Exposed so budgets.py can map table rows back to cloud keys without either
+    module owning a second copy of the mapping.
+    """
+    for cloud, pair in _CLOUD_MAP.items():
+        if pair == (type_, cost_head):
+            return cloud
+    return None
+
+
 def configured(cfg: dict) -> bool:
     return bool(cfg.get("cost_ch_host") and cfg.get("cost_ch_user")
                and cfg.get("cost_ch_password"))
@@ -61,8 +75,11 @@ def _account(section_label: str) -> str:
 
 def _row(day: date, cloud: str, account: str, service: str,
          cost_native: float, currency: str, fx_rate: float,
-         units: float | None = None, type_head: tuple | None = None) -> dict:
+         units: float | None = None, type_head: tuple | None = None,
+         cost_invoiced_native: float | None = None) -> dict:
     typ, head = type_head or _CLOUD_MAP.get(cloud, ("Other", cloud))
+    # No credits on this source (the vendor bill) => invoiced equals usage.
+    invoiced = cost_native if cost_invoiced_native is None else cost_invoiced_native
     return {
         "date": day.isoformat(),
         "type": typ,
@@ -73,29 +90,217 @@ def _row(day: date, cloud: str, account: str, service: str,
         "currency": currency,
         "fx_rate": round(fx_rate, 6),
         "cost_inr": round(cost_native * fx_rate, 6),
+        "cost_native_invoiced": round(invoiced, 6),
+        "cost_inr_invoiced": round(invoiced * fx_rate, 6),
         "units": units,
     }
 
 
-def _vendor_rows(cfg: dict, day) -> list[dict]:
-    """Vendor per-module rows for one day, if configured. Reporting currency, fx
-    1.0. Never raises — a session-token expiry must not fail the whole write."""
+def _vendor_month_to_date(cfg: dict, day: date) -> dict[str, int]:
+    """Sum of `units` already recorded this month, per billing unit, for every
+    day strictly before `day`. This is the baseline a tiered price needs to
+    know which slab today's requests fall into.
+
+    Reads FINAL (see module docstring) so an unmerged duplicate row from a
+    same-day re-run never double-counts the baseline. Returns {} — never
+    raises — if the store isn't configured or the query fails; the caller
+    then prices today's count entirely in the lowest tier, which undercounts
+    rather than blocking the run on a ClickHouse hiccup.
+    """
+    if not configured(cfg):
+        return {}
+    month_start = day.replace(day=1)
+    db = cfg.get("cost_ch_database", "cost_analytics")
+    tbl = cfg.get("cost_ch_table", "cost_daily")
+    query = (
+        f"SELECT service, sum(units) AS mtd FROM {db}.{tbl} FINAL "
+        f"WHERE cost_head = {{cost_head:String}} AND type = {{vtype:String}} "
+        f"AND date >= {{start:Date}} AND date < {{day:Date}} "
+        f"GROUP BY service FORMAT JSONEachRow"
+    )
+    qs = urllib.parse.urlencode({
+        "query": query,
+        "param_cost_head": cfg.get("vendor_cost_head", "Vendor"),
+        "param_vtype": cfg.get("vendor_type", "Data and Tools"),
+        "param_start": month_start.isoformat(),
+        "param_day": day.isoformat(),
+    })
+    scheme = "https" if cfg.get("cost_ch_secure") else "http"
+    url = f"{scheme}://{cfg['cost_ch_host']}:{cfg.get('cost_ch_port', 8123)}/?{qs}"
+    req = urllib.request.Request(url, headers={
+        "X-ClickHouse-User": cfg["cost_ch_user"],
+        "X-ClickHouse-Key": cfg["cost_ch_password"],
+    })
+    try:
+        resp = urllib.request.urlopen(req, timeout=_TIMEOUT)
+        out = {}
+        for line in resp.read().decode().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            out[row["service"]] = int(float(row["mtd"]))
+        return out
+    except Exception as e:
+        log.warning("Vendor month-to-date query for %s failed (%s) — pricing today's "
+                    "volume entirely in the lowest tier", day, e)
+        return {}
+
+
+def vendor_priced_day(cfg: dict, day: date) -> list[dict] | None:
+    """Priced vendor rows for one day: [{"account","service","cost","units"}].
+
+    Returns None — distinct from a real [] — when the day's log is
+    unavailable (vendor fetch failure; the vendor's export has real gaps, see
+    vendor_billing's module docstring). A day with a valid, empty log
+    (genuinely zero traffic) returns [] instead. Callers must not conflate the
+    two: treating "we don't know" as "zero" would understate every later day's
+    tier once volume crosses a slab boundary.
+    """
     if not vendor_billing.configured(cfg):
         return []
     try:
-        hits = vendor_billing.fetch_day(cfg, day)
+        counts = vendor_billing.fetch_day_counts(cfg, day)
     except Exception as e:
-        log.error("Vendor billing fetch for %s failed (token expired?): %s", day, e)
+        log.warning("Vendor request log for %s unavailable: %s", day, e)
+        return None
+    if not counts:
+        return []
+    mtd = _vendor_month_to_date(cfg, day)
+    return vendor_billing.price_units(cfg, counts, mtd)
+
+
+def _vendor_rows(cfg: dict, day) -> list[dict]:
+    """Vendor per-unit rows for one day, if configured. Reporting currency, fx
+    1.0. Never raises — an unavailable day must not fail the whole write."""
+    hits = vendor_priced_day(cfg, day)
+    if not hits:
         return []
     th = (cfg.get("vendor_type", "Data and Tools"), cfg.get("vendor_cost_head", "Vendor"))
     return [_row(day, "VENDOR", h["account"], h["service"], h["cost"],
                  cfg["report_currency"], 1.0, units=h.get("units"), type_head=th) for h in hits]
 
 
+def exotel_priced_day(cfg: dict, day: date) -> list[dict] | None:
+    """Priced Exotel rows for one day: [{"account","service","cost","units"}].
+
+    No month-to-date baseline needed — Exotel prices each call itself, so
+    there's no slab to track. Same None-vs-[] contract as vendor_priced_day:
+    None means the fetch failed (unavailable), [] means a real zero-call day.
+    """
+    if not exotel_billing.configured(cfg):
+        return []
+    try:
+        return exotel_billing.fetch_day(cfg, day)
+    except Exception as e:
+        log.warning("Exotel call log for %s unavailable: %s", day, e)
+        return None
+
+
+def exotel_stored_day(cfg: dict, day: date) -> list[dict] | None:
+    if not configured(cfg):
+        return None
+    db = cfg.get("cost_ch_database", "cost_analytics")
+    tbl = cfg.get("cost_ch_table", "cost_daily")
+    query = (
+        f"SELECT service, sum(cost_native) AS cost, sum(units) AS units FROM {db}.{tbl} FINAL "
+        f"WHERE cost_head = {{cost_head:String}} AND type = {{vtype:String}} AND date = {{day:Date}} "
+        f"GROUP BY service FORMAT JSONEachRow"
+    )
+    qs = urllib.parse.urlencode({
+        "query": query,
+        "param_cost_head": cfg.get("exotel_cost_head", "Exotel"),
+        "param_vtype": cfg.get("exotel_type", "Data and Tools"),
+        "param_day": day.isoformat(),
+    })
+    scheme = "https" if cfg.get("cost_ch_secure") else "http"
+    url = f"{scheme}://{cfg['cost_ch_host']}:{cfg.get('cost_ch_port', 8123)}/?{qs}"
+    req = urllib.request.Request(url, headers={
+        "X-ClickHouse-User": cfg["cost_ch_user"],
+        "X-ClickHouse-Key": cfg["cost_ch_password"],
+    })
+    account = cfg.get("exotel_account_label") or "Exotel"
+    try:
+        resp = urllib.request.urlopen(req, timeout=_TIMEOUT)
+        rows = []
+        for line in resp.read().decode().splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            rows.append({"account": account, "service": r["service"],
+                        "cost": float(r["cost"]), "units": float(r["units"])})
+        return rows
+    except Exception as e:
+        log.warning("Exotel stored-day read for %s failed: %s", day, e)
+        return None
+
+
+def _exotel_rows(cfg: dict, day) -> list[dict]:
+    """Exotel per-direction rows for one day, if configured. Reporting
+    currency, fx 1.0. Never raises — an unavailable day must not fail the
+    whole write."""
+    hits = exotel_priced_day(cfg, day)
+    if not hits:
+        return []
+    th = (cfg.get("exotel_type", "Data and Tools"), cfg.get("exotel_cost_head", "Exotel"))
+    return [_row(day, "EXOTEL", h["account"], h["service"], h["cost"],
+                 cfg["report_currency"], 1.0, units=h.get("units"), type_head=th) for h in hits]
+
+
+def _fixed_vendor_rows(cfg: dict, day) -> list[dict]:
+    """Fixed-cost vendor rows for one day. Reporting currency, fx 1.0.
+    Never raises — a ClickHouse hiccup must not fail the whole write."""
+    hits = fixed_vendors.daily_rows(cfg, day)
+    if not hits:
+        return []
+    fv_type = cfg.get("fixed_vendor_type", "Data and Tools")
+    return [_row(day, "FIXED", h["cost_head"], h["service"], h["cost"],
+                 cfg["report_currency"], 1.0, units=h.get("units"),
+                 type_head=(fv_type, h["cost_head"])) for h in hits]
+
+
+_COLUMNS_CACHE: dict[str, set[str]] = {}
+
+
+def _table_columns(cfg: dict) -> set[str]:
+    """Column names of the target table, read once per process.
+
+    Lets the code ship before the invoiced columns are added: rows are filtered to
+    what the table actually has, so a pre-migration table takes the same write it
+    always did instead of failing with UNKNOWN_IDENTIFIER.
+    """
+    db = cfg.get("cost_ch_database", "cost_analytics")
+    tbl = cfg.get("cost_ch_table", "cost_daily")
+    key = f"{db}.{tbl}"
+    if key in _COLUMNS_CACHE:
+        return _COLUMNS_CACHE[key]
+    scheme = "https" if cfg.get("cost_ch_secure") else "http"
+    url = (f"{scheme}://{cfg['cost_ch_host']}:{cfg.get('cost_ch_port', 8123)}/"
+           f"?query=" + urllib.parse.quote(f"SELECT name FROM system.columns "
+                                           f"WHERE database = '{db}' AND table = '{tbl}'"))
+    req = urllib.request.Request(url, headers={
+        "X-ClickHouse-User": cfg["cost_ch_user"],
+        "X-ClickHouse-Key": cfg["cost_ch_password"],
+    })
+    resp = urllib.request.urlopen(req, timeout=_TIMEOUT)
+    cols = {line.strip() for line in resp.read().decode().splitlines() if line.strip()}
+    _COLUMNS_CACHE[key] = cols
+    return cols
+
+
 def _insert(cfg: dict, rows: list[dict]) -> int:
     """Bulk INSERT via JSONEachRow. Returns the number of rows written."""
     if not rows:
         return 0
+    try:
+        cols = _table_columns(cfg)
+    except Exception as e:
+        # Probe failure must not lose the write; send every key and let ClickHouse
+        # decide. A pre-migration table then fails loudly, which is the right signal.
+        log.warning("Could not read %s columns (%s) — inserting all fields",
+                    cfg.get("cost_ch_table", "cost_daily"), e)
+        cols = None
+    if cols:
+        rows = [{k: v for k, v in r.items() if k in cols} for r in rows]
     db = cfg.get("cost_ch_database", "cost_analytics")
     tbl = cfg.get("cost_ch_table", "cost_daily")
     scheme = "https" if cfg.get("cost_ch_secure") else "http"
@@ -121,18 +326,20 @@ def _rows_from_report(cfg: dict, report: dict) -> list[dict]:
     day = report["date"]
     rows = []
     for s in report["sections"]:
-        # The vendor section is persisted separately by _vendor_rows — with its own
-        # cost_head/type and per-module usage units, freshly fetched. Letting it also
-        # flow through here would double-write the day: once under the configured
-        # vendor cost_head and again under the generic fallback ("Other"/"VENDOR").
-        if s["cloud"] == "VENDOR":
+        # The vendor/Exotel sections are persisted separately by _vendor_rows /
+        # _exotel_rows — with their own cost_head/type and per-unit usage,
+        # freshly fetched. Letting them also flow through here would double-write
+        # the day: once under the configured cost_head and again under the
+        # generic fallback ("Other"/"VENDOR" or "Other"/"EXOTEL").
+        if s["cloud"] in ("VENDOR", "EXOTEL"):
             continue
         fx = money.rate(cfg, s["currency"], cfg["report_currency"])
         for r in s["rows"]:
             if not r["today"]:
                 continue
             rows.append(_row(day, s["cloud"], s["label"], r["service"],
-                             r["today"], s["currency"], fx))
+                             r["today"], s["currency"], fx,
+                             cost_invoiced_native=r["today_invoiced"]))
     return rows
 
 
@@ -164,6 +371,85 @@ def _fx_series(cfg: dict, start: date, end: date) -> dict:
             log.warning("FX fetch for %s failed: %s", d, e)
         d += timedelta(days=1)
     return out
+
+
+def _vendor_backfill_rows(cfg: dict, start: date, end: date) -> list[dict]:
+    """Vendor rows for [start, end), pricing each day against a running
+    month-to-date total tracked IN MEMORY as the loop advances.
+
+    This can't reuse _vendor_month_to_date per day the way the live daily path
+    does: backfill inserts everything in one bulk _insert at the very end (see
+    backfill()), so a same-run earlier day's units are not yet in ClickHouse
+    when a later day in the same backfill would need them as its baseline —
+    querying per day would silently price every day as if it were the 1st of
+    the month. The running total is seeded from ClickHouse once per month
+    boundary crossed (via _vendor_month_to_date), which correctly picks up
+    real prior history for a backfill that starts mid-month, then advances
+    in memory from there.
+
+    A day whose log is unavailable is skipped (not zero-priced) and does not
+    advance the running total, consistent with vendor_priced_day's contract.
+    """
+    th = (cfg.get("vendor_type", "Data and Tools"), cfg.get("vendor_cost_head", "Vendor"))
+    rows: list[dict] = []
+    running: dict[str, int] = {}
+    seeded_month: tuple[int, int] | None = None
+    unavailable: list[date] = []
+
+    d = start
+    while d < end:
+        month_key = (d.year, d.month)
+        if month_key != seeded_month:
+            running = _vendor_month_to_date(cfg, d)
+            seeded_month = month_key
+        try:
+            day_counts = vendor_billing.fetch_day_counts(cfg, d)
+        except Exception as e:
+            log.warning("Vendor request log for %s unavailable during backfill: %s", d, e)
+            unavailable.append(d)
+            d += timedelta(days=1)
+            continue
+        if day_counts:
+            priced = vendor_billing.price_units(cfg, day_counts, running)
+            rows += [_row(d, "VENDOR", h["account"], h["service"], h["cost"],
+                          cfg["report_currency"], 1.0, units=h.get("units"), type_head=th)
+                     for h in priced]
+            for unit, n in day_counts.items():
+                running[unit] = running.get(unit, 0) + n
+        d += timedelta(days=1)
+
+    if unavailable:
+        log.warning("Vendor log unavailable for %d day(s) during backfill: %s",
+                    len(unavailable), ", ".join(x.isoformat() for x in unavailable))
+    return rows
+
+
+def _exotel_backfill_rows(cfg: dict, start: date, end: date) -> list[dict]:
+    """Exotel rows for [start, end). No running total to seed or carry — each
+    day prices itself from the vendor's own `Price` field. A day whose call log
+    is unavailable is skipped, same as the live path."""
+    th = (cfg.get("exotel_type", "Data and Tools"), cfg.get("exotel_cost_head", "Exotel"))
+    rows: list[dict] = []
+    unavailable: list[date] = []
+
+    d = start
+    while d < end:
+        try:
+            hits = exotel_billing.fetch_day(cfg, d)
+        except Exception as e:
+            log.warning("Exotel call log for %s unavailable during backfill: %s", d, e)
+            unavailable.append(d)
+            d += timedelta(days=1)
+            continue
+        rows += [_row(d, "EXOTEL", h["account"], h["service"], h["cost"],
+                      cfg["report_currency"], 1.0, units=h.get("units"), type_head=th)
+                 for h in hits]
+        d += timedelta(days=1)
+
+    if unavailable:
+        log.warning("Exotel log unavailable for %d day(s) during backfill: %s",
+                    len(unavailable), ", ".join(x.isoformat() for x in unavailable))
+    return rows
 
 
 def backfill(cfg: dict, start: date, end: date) -> dict:
@@ -201,30 +487,39 @@ def backfill(cfg: dict, start: date, end: date) -> dict:
 
     def emit(scoped: dict, cloud: str, currency: str) -> list[dict]:
         out = []
-        for label, df in scoped.items():
-            for day in df.index:
+        for label, fr in scoped.items():
+            usage, inv = fr["usage"], fr["invoiced"]
+            for day in usage.index:
                 if not (start <= day < end):
                     continue
                 r = rate_for(day, currency)
-                for svc in df.columns:
+                for svc in usage.columns:
                     if svc == "Total":
                         continue
-                    v = float(df.at[day, svc])
+                    v = float(usage.at[day, svc])
                     if not v:
                         continue
-                    out.append(_row(day, cloud, label, svc, v, currency, r))
+                    iv = float(inv.at[day, svc]) if (day in inv.index
+                                                     and svc in inv.columns) else v
+                    out.append(_row(day, cloud, label, svc, v, currency, r,
+                                    cost_invoiced_native=iv))
         return out
 
     counts: dict[str, int] = {}
     want = cfg.get("provider", "all")
 
     if vendor_billing.configured(cfg):
-        vend = []
+        counts["vendor"] = _insert(cfg, _vendor_backfill_rows(cfg, start, end))
+    if exotel_billing.configured(cfg):
+        counts["exotel"] = _insert(cfg, _exotel_backfill_rows(cfg, start, end))
+
+    if fixed_vendors.configured(cfg):
+        fv = []
         d = start
         while d < end:
-            vend += _vendor_rows(cfg, d)
+            fv += _fixed_vendor_rows(cfg, d)
             d += timedelta(days=1)
-        counts["vendor"] = _insert(cfg, vend)
+        counts["fixed"] = _insert(cfg, fv)
 
     if want in ("aws", "all") and cfg.get("aws_accounts"):
         rows = emit(providers.get("aws").fetch_by_service(cfg, end=end), "AWS", "USD")
@@ -254,7 +549,9 @@ def write_report(cfg: dict, report: dict) -> None:
     if not configured(cfg):
         log.info("Cost store not configured — skipping ClickHouse write")
         return
-    rows = _rows_from_report(cfg, report) + _vendor_rows(cfg, report["date"])
+    rows = (_rows_from_report(cfg, report) + _vendor_rows(cfg, report["date"])
+            + _exotel_rows(cfg, report["date"])
+            + _fixed_vendor_rows(cfg, report["date"]))
     try:
         n = _insert(cfg, rows)
         log.info("Wrote %d cost rows to ClickHouse for %s", n, report["date"])

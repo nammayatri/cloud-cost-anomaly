@@ -18,7 +18,9 @@ from pathlib import Path
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
+import anomaly
 import collect
+import digest
 import image_render
 import money
 
@@ -159,12 +161,16 @@ def _cloud_order(report: dict) -> list[str]:
     return [c for c, _ in sorted(totals.items(), key=lambda kv: kv[1], reverse=True)]
 
 
-def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
+def build_root_blocks(cfg: dict, report: dict,
+                      merge_data_tools: bool = False) -> tuple[list[dict], list[dict]]:
     """Thread root: one line per cloud family, its spend, and its monthly budget.
 
     The root answers only "how much, and is that within budget". Every breakdown
     lives in the thread, so the channel view stays four lines regardless of how
     many accounts exist.
+
+    `merge_data_tools` folds the named vendors (Hyperverge, Exotel) into the single
+    "Data and Tools" line the dashboard uses; the grand total is unaffected.
     """
     d = report["date"]
     t = report["totals"]
@@ -177,39 +183,57 @@ def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
         "text": {"type": "plain_text", "text": f"Cloud Costs On {d.isoformat()}", "emoji": True},
     }]
 
-    # "Cloud" = the infrastructure clouds (AWS + GCP). Maps and the third-party
-    # vendor are their own named buckets, each shown as a single total line, and
-    # all three roll into the grand total. The vendor's display name is config.
-    _NAMED = {"GMP", "VENDOR"}
-    vendor_label = cfg.get("vendor_cost_head") or "Vendor"
+    # "Cloud" = the infrastructure clouds (AWS + GCP). Maps and the named
+    # vendors are their own buckets, each shown as a single total line, and all
+    # of them roll into the grand total. Each vendor's display name is config.
+    _NAMED = {"GMP", "VENDOR", "EXOTEL"}
+    named_labels = {"VENDOR": cfg.get("vendor_cost_head") or "Vendor",
+                    "EXOTEL": cfg.get("exotel_cost_head") or "Exotel"}
     cloud_total = sum(v for c, v in t["by_cloud"].items() if c not in _NAMED)
     maps_total = t["by_cloud"].get("GMP", 0.0)
-    vendor_total = t["by_cloud"].get("VENDOR", 0.0)
+    named_totals = {c: t["by_cloud"].get(c, 0.0) for c in ("VENDOR", "EXOTEL")}
     cloud_budget = sum(v for c, v in budgets.items() if c not in _NAMED and v)
+
+    show_inv = _any_credits(cfg, report["sections"])
+    inv_by_cloud = t["by_cloud_invoiced"]
+    cloud_inv = sum(v for c, v in inv_by_cloud.items() if c not in _NAMED)
+    maps_inv = inv_by_cloud.get("GMP", 0.0)
+    named_inv = {c: inv_by_cloud.get(c, 0.0) for c in ("VENDOR", "EXOTEL")}
 
     entries = []
     for cloud in _cloud_order(report):
         if cloud in _NAMED:
             continue
         entries.append((f"{_cloud_name(cloud)} All Accounts", t["by_cloud"][cloud],
-                        budgets.get(cloud)))
+                        budgets.get(cloud), inv_by_cloud.get(cloud, 0.0)))
     if maps_total:
-        entries.append(("Maps Total", maps_total, (budgets.get("GMP") or None)))
-    if vendor_total:
-        entries.append((f"{vendor_label} Total", vendor_total, (budgets.get("VENDOR") or None)))
-    grand = cloud_total + maps_total + vendor_total
+        entries.append(("Maps Total", maps_total, (budgets.get("GMP") or None), maps_inv))
+    if merge_data_tools:
+        if any(named_totals.values()):
+            entries.append(("Data and Tools", sum(named_totals.values()),
+                            (sum(budgets.get(c) or 0 for c in named_totals) or None),
+                            sum(named_inv.values())))
+    else:
+        for c in ("VENDOR", "EXOTEL"):
+            if named_totals[c]:
+                entries.append((f"{named_labels[c]} Total", named_totals[c],
+                                (budgets.get(c) or None), named_inv[c]))
+    named_total = sum(named_totals.values())
+    named_budget = sum(budgets.get(c) or 0 for c in ("VENDOR", "EXOTEL"))
+    grand = cloud_total + maps_total + named_total
     entries.append(("Total", grand,
-                    (cloud_budget + (budgets.get("GMP") or 0) + (budgets.get("VENDOR") or 0)) or None))
+                    (cloud_budget + (budgets.get("GMP") or 0) + named_budget) or None,
+                    cloud_inv + maps_inv + sum(named_inv.values())))
 
     # The goal is shown as a DAILY figure (monthly budget / projection days) so it
     # sits in the same units as the cost beside it. Comparing a day's spend to a
     # monthly budget in the same row invites a 30x misreading.
     rows = []
-    for label, val, budget in entries:
+    for label, val, budget, invoiced in entries:
         daily_goal = (budget / days) if budget else None
         pct = ((val - daily_goal) / daily_goal * 100.0) if daily_goal else None
         diff = (val - daily_goal) if daily_goal else None
-        rows.append([
+        row = [
             label,
             money.fmt(cfg, val),
             money.fmt(cfg, daily_goal) if daily_goal else "-",
@@ -217,7 +241,14 @@ def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
             # whether the gap is worth chasing.
             (("+" if diff > 0 else "") + money.fmt(cfg, diff) + f" ({pct:+.0f}%)")
             if daily_goal else "-",
-        ])
+        ]
+        if show_inv:
+            row.insert(2, money.fmt(cfg, invoiced))
+        rows.append(row)
+
+    headers = ["Account", "Current", "Goal/day", "Rate"]
+    if show_inv:
+        headers.insert(2, "Invoiced")
     # A one-line verdict above the table. Emoji live outside the code block on
     # purpose — inside it they are double-width and shear the column alignment.
     total_budget = sum(v for v in budgets.values() if v)
@@ -232,8 +263,7 @@ def build_root_blocks(cfg: dict, report: dict) -> tuple[list[dict], list[dict]]:
                    f"{money.fmt(cfg, abs(over))}/month {'above' if over > 0 else 'below'} plan")
         body.append({"type": "section", "text": {"type": "mrkdwn", "text": verdict}})
     body.append({"type": "section", "text": {"type": "mrkdwn",
-        "text": "```\n" + _mono_table(["Account", "Current", "Goal/day", "Rate"], rows)
-                + "\n```"}})
+        "text": "```\n" + _mono_table(headers, rows) + "\n```"}})
 
     # Mentions last: the numbers are what the reader came for, and a row of pings
     # above them is just a wall to scroll past. Position has no effect on whether
@@ -264,18 +294,40 @@ def _account_split_blocks(cfg: dict, report: dict, clouds, title: str) -> list[d
     if not secs:
         return []
     rc = cfg["report_currency"]
-    dec = 0 if rc == "INR" else 2
-    rows = [[_display(s, report), _num(s["total_report"], dec),
-             _amount_pct(s["prev_total_report"], s["dod_pct"], dec),
-             _amount_pct(s["lw_total_report"], s["wow_pct"], dec)] for s in secs]
+    dec = _dec(cfg)
+    show_inv = _any_credits(cfg, secs)
+    rows = []
+    for s in secs:
+        row = [_display(s, report), _num(s["total_report"], dec),
+               _amount_pct(s["prev_total_report"], s["dod_pct"], dec),
+               _amount_pct(s["lw_total_report"], s["wow_pct"], dec)]
+        if show_inv:
+            row.insert(2, _num(s["total_invoiced_report"], dec))
+        rows.append(row)
     total = sum(s["total_report"] for s in secs)
     prev = sum(s["prev_total_report"] for s in secs)
     lw = sum(s["lw_total_report"] for s in secs)
-    rows.append(["TOTAL", _num(total, dec),
+    total_row = ["TOTAL", _num(total, dec),
                  _amount_pct(prev, _pct_of(total, prev), dec),
-                 _amount_pct(lw, _pct_of(total, lw), dec)])
-    return _chunk_code_blocks(
-        title, _mono_table(["Account", f"cost{rc}", "vs prev day", "vs last week"], rows))
+                 _amount_pct(lw, _pct_of(total, lw), dec)]
+    if show_inv:
+        total_row.insert(2, _num(sum(s["total_invoiced_report"] for s in secs), dec))
+    rows.append(total_row)
+    headers = ["Account", f"cost{rc}", "vs prev day", "vs last week"]
+    if show_inv:
+        headers.insert(2, "Invoiced")
+    return _chunk_code_blocks(title, _mono_table(headers, rows))
+
+
+def _dec(cfg: dict) -> int:
+    """Decimal places for the reporting currency — rupees whole, others to paise."""
+    return 0 if cfg["report_currency"] == "INR" else 2
+
+
+def _any_credits(cfg: dict, sections) -> bool:
+    """True when any scope in this table had credits worth showing."""
+    return any(collect.credits_visible(s["total_report"], s["total_invoiced_report"], _dec(cfg))
+               for s in sections)
 
 
 def _pct_of(curr, base):
@@ -289,31 +341,46 @@ def _runrate_blocks(cfg: dict, report: dict) -> list[dict]:
     if not proj:
         return []
     days = int(cfg.get("projection_days") or 30)
-    rows = [[e["label"], money.fmt(cfg, e["projected"]),
-             money.fmt(cfg, e["budget"]) if e["budget"] else "-",
-             # Signed amount as well as percent: "+136%" on a small budget and
-             # "+10%" on a large one can be the same rupees, and the rupees are
-             # what actually has to be found.
-             (("+" if e["diff"] > 0 else "") + money.fmt(cfg, e["diff"]))
-             if e.get("diff") is not None else "-",
-             f"{e['pct']:+.0f}%" if e["pct"] is not None else "-",
-             ("OVER" if e["pct"] > 0 else "under") if e["pct"] is not None else ""]
-            for e in proj]
-    return _chunk_code_blocks(
-        f"*Monthly run-rate* _(today x {days})_",
-        _mono_table(["Bucket", "Projected", "Budget", "Over/under", "vs Budget", ""], rows))
+    show_inv = _any_credits(cfg, report["sections"])
+    rows = []
+    for e in proj:
+        row = [e["label"], money.fmt(cfg, e["projected"]),
+               money.fmt(cfg, e["budget"]) if e["budget"] else "-",
+               # Signed amount as well as percent: "+136%" on a small budget and
+               # "+10%" on a large one can be the same rupees, and the rupees are
+               # what actually has to be found.
+               (("+" if e["diff"] > 0 else "") + money.fmt(cfg, e["diff"]))
+               if e.get("diff") is not None else "-",
+               f"{e['pct']:+.0f}%" if e["pct"] is not None else "-",
+               ("OVER" if e["pct"] > 0 else "under") if e["pct"] is not None else ""]
+        if show_inv:
+            row.insert(2, money.fmt(cfg, e["projected_invoiced"]))
+        rows.append(row)
+    headers = ["Bucket", "Projected", "Budget", "Over/under", "vs Budget", ""]
+    if show_inv:
+        headers.insert(2, "Invoiced")
+    return _chunk_code_blocks(f"*Monthly run-rate* _(today x {days})_", _mono_table(headers, rows))
 
 
 def _per_ride_blocks(cfg: dict, report: dict) -> list[dict]:
     econ = collect.unit_economics(cfg, report)
     if not econ:
         return []
-    rows = [[e["label"], money.fmt(cfg, e["cost"]), f"{e['rides']:,}",
-             money.fmt(cfg, e["per_ride"], decimals=2)] for e in econ]
+    show_inv = _any_credits(cfg, report["sections"])
+    rows = []
+    for e in econ:
+        row = [e["label"], money.fmt(cfg, e["cost"]), f"{e['rides']:,}",
+               money.fmt(cfg, e["per_ride"], decimals=2)]
+        if show_inv:
+            row.append(money.fmt(cfg, e["per_ride_invoiced"], decimals=2)
+                       if e.get("per_ride_invoiced") is not None else "-")
+        rows.append(row)
+    headers = ["Basis", "Cost", "Rides", "Per ride"]
+    if show_inv:
+        headers.append("Per ride (inv)")
     rides = report["rides"]
     src = "  ·  ".join(f"{k}: {v:,}" for k, v in (rides.get("by_source") or {}).items())
-    blocks = _chunk_code_blocks("*Cost per ride*",
-                                _mono_table(["Basis", "Cost", "Rides", "Per ride"], rows))
+    blocks = _chunk_code_blocks("*Cost per ride*", _mono_table(headers, rows))
     if src:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": src}]})
     return blocks
@@ -342,9 +409,16 @@ def _section_table_blocks(cfg: dict, report: dict, section: dict, limit: int = 2
     if len(rows) < len(section["rows"]):
         # Never let a cap read as full coverage.
         title += f"  _(top {len(rows)} of {len(section['rows'])}; full list in the workbook)_"
-    return _chunk_code_blocks(
+    blocks = _chunk_code_blocks(
         title,
         _mono_table(["Service", f"cost{rc}", "vs prev day", "vs last week"], rows))
+    # The grid stays single-basis — seven day columns plus two comparisons is
+    # already at the width a phone can read — so credits are stated once, here.
+    if collect.credits_visible(section["total_report"], section["total_invoiced_report"], dec):
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
+            "text": f"credits applied: -{_num(section['credits_report'], dec)}"
+                    f"  →  invoiced {_num(section['total_invoiced_report'], dec)}"}]})
+    return blocks
 
 
 def _gmp_table_blocks(cfg: dict, report: dict, limit: int = 20) -> list[dict]:
@@ -548,7 +622,7 @@ def _image_specs(cfg: dict, report: dict) -> list[tuple[str, list[dict]]]:
     summary = top_blocks + [b for b in attachments[0]["blocks"]
                             if b.get("text", {}).get("text") != mention]
 
-    infra = {s["cloud"] for s in report["sections"] if s["cloud"] not in ("GMP", "VENDOR")}
+    infra = {s["cloud"] for s in report["sections"] if s["cloud"] not in ("GMP", "VENDOR", "EXOTEL")}
     specs: list[tuple[str, list[dict]]] = [
         ("summary", summary),
         ("cloud-account-split",
@@ -557,14 +631,17 @@ def _image_specs(cfg: dict, report: dict) -> list[tuple[str, list[dict]]]:
     vend = next((sec for sec in report["sections"] if sec["cloud"] == "VENDOR"), None)
     if vend:
         specs.append(("vendor-by-module", _section_table_blocks(cfg, report, vend)))
+    exo = next((sec for sec in report["sections"] if sec["cloud"] == "EXOTEL"), None)
+    if exo:
+        specs.append(("exotel-by-direction", _section_table_blocks(cfg, report, exo)))
     specs.append(("maps",
                   _account_split_blocks(cfg, report, {"GMP"}, "*Maps — account split*")
                   + _gmp_table_blocks(cfg, report)))
     specs.append(("monthly-run-rate", _runrate_blocks(cfg, report)))
     specs.append(("cost-per-ride", _per_ride_blocks(cfg, report)))
     for section in sorted(report["sections"], key=lambda x: x["total_report"], reverse=True):
-        if section["cloud"] in ("GMP", "VENDOR"):
-            continue          # GMP via the per-API table, vendor via the by-module reply
+        if section["cloud"] in ("GMP", "VENDOR", "EXOTEL"):
+            continue          # GMP via the per-API table, vendors via their own by-module replies
         specs.append((_account(section["label"]),
                       _section_table_blocks(cfg, report, section)))
     specs.append(("biggest-increases", _movers_blocks(cfg, report, rising=True)))
@@ -611,27 +688,42 @@ def _post_blocks(client: WebClient, *, retries: int = 6, **kwargs):
             raise
 
 
+def dashboard_link(cfg: dict, day) -> str:
+    """Executive-cost dashboard pinned to the report day alone, or "" if unset."""
+    base = (cfg.get("control_center_dashboard") or "").strip()
+    return f"{base}?from={day.isoformat()}&to={day.isoformat()}" if base else ""
+
+
 def post(cfg: dict, report: dict, xlsx_path: str) -> None:
-    """The summary card + mentions ARE the root message; every breakdown threads
-    under it, then the workbook. Each image posts as an inline image block in a real
-    message — that yields a reliable message ts to thread under (a raw file upload
-    does not). Works with a channel #name or id."""
+    """Compact daily digest: the budget table as the root, then ONE thread of at
+    most two replies — biggest movers per bucket, and (only when something tripped)
+    the anomaly alert. The per-account breakdowns and the workbook stay in the
+    Xyne report and the Control Center dashboard; the link below goes to the day.
+
+    The root is an inline image block in a real message — that yields a reliable
+    message ts to thread under (a raw file upload does not). Works with a channel
+    #name or id."""
+    if not cfg.get("slack_enabled", True):
+        log.info("Slack disabled via config — skipping")
+        return
     client = WebClient(token=cfg["slack_bot_token"])
     d = report["date"]
     channel = cfg["slack_channel_id"]
     tmp = tempfile.mkdtemp(prefix="cost-img-")
-    images = render_images(cfg, report, tmp)          # summary first
     mention = _mention_text(cfg.get("mention", ""))
+    link = dashboard_link(cfg, d)
 
-    # Upload every image up front to get file ids. Doing them all first lets the
-    # files settle before they're referenced in a block (Slack rejects a just-
-    # uploaded file with `invalid_blocks`); _post_blocks retries for the rest.
-    uploaded = [(name, _upload_id(client, path, name, f"{name}.png"))
-                for name, path in images]
+    # Summary card = header + verdict + totals table, minus the mention row — an
+    # image can't ping anyone, so the mentions ride the message text instead.
+    top_blocks, attachments = build_root_blocks(cfg, report, merge_data_tools=True)
+    card = top_blocks + [b for b in attachments[0]["blocks"]
+                         if b.get("text", {}).get("text") != mention]
+    path = image_render.render(_blocks_to_lines(card), str(Path(tmp) / "summary.png"))
+    summary_id = _upload_id(client, path, "summary", "summary.png")
 
-    # Root: headline + mentions, then the summary card as an inline image block.
     head = f"*Cloud costs — {d.isoformat()}*" + (f"\n{mention}" if mention else "")
-    _, summary_id = uploaded[0]
+    if link:
+        head += f"\n<{link}|Open in Control Center>"
     root = _post_blocks(
         client, channel=channel, text=f"Cloud cost report — {d.isoformat()}",
         blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": head}},
@@ -639,16 +731,11 @@ def post(cfg: dict, report: dict, xlsx_path: str) -> None:
         unfurl_links=False, unfurl_media=False)
     channel, ts = root["channel"], root["ts"]
 
-    # Breakdowns thread under the summary, each as its own image block.
-    for name, fid in uploaded[1:]:
-        _post_blocks(client, channel=channel, thread_ts=ts, text=name,
-                     blocks=[_image_block(fid, name)],
-                     unfurl_links=False, unfurl_media=False)
-
-    # The workbook is the deliverable — allowed to raise rather than be swallowed.
-    client.files_upload_v2(
-        channel=channel, thread_ts=ts, file=xlsx_path,
-        filename=f"{d.isoformat()}-cloud-costs.xlsx",
-        title=f"Cloud costs {d.isoformat()}",
-        initial_comment="Full per-service breakdown, 7 days per account.")
-    log.info("Posted report and workbook to %s", cfg["slack_channel_id"])
+    replies = [digest.movers_message(cfg, report)]
+    found = anomaly.detect(cfg, report)
+    if found:
+        replies.append(digest.anomaly_message(cfg, report, found, mention, link))
+    for text in replies:
+        client.chat_postMessage(channel=channel, thread_ts=ts, text=text,
+                                unfurl_links=False, unfurl_media=False)
+    log.info("Posted digest to %s (%d anomalies)", cfg["slack_channel_id"], len(found))
