@@ -42,7 +42,7 @@ def _rows(cfg: dict, month: date) -> list[dict]:
     query = (
         f"SELECT type, cost_head, account, argMax(budget_inr, month) AS budget_inr "
         f"FROM {db}.{_TABLE} FINAL "
-        f"WHERE month <= {{month:Date}} "
+        f"WHERE month <= {{month:Date}} AND account != 'fixed' "
         f"GROUP BY type, cost_head, account FORMAT JSONEachRow"
     )
     qs = urllib.parse.urlencode({"query": query, "param_month": month.isoformat()})

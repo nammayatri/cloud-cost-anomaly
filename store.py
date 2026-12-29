@@ -28,6 +28,7 @@ import urllib.request
 from datetime import date, timedelta
 
 import exotel_billing
+import fixed_vendors
 import money
 import providers
 import vendor_billing
@@ -243,6 +244,18 @@ def _exotel_rows(cfg: dict, day) -> list[dict]:
     th = (cfg.get("exotel_type", "Data and Tools"), cfg.get("exotel_cost_head", "Exotel"))
     return [_row(day, "EXOTEL", h["account"], h["service"], h["cost"],
                  cfg["report_currency"], 1.0, units=h.get("units"), type_head=th) for h in hits]
+
+
+def _fixed_vendor_rows(cfg: dict, day) -> list[dict]:
+    """Fixed-cost vendor rows for one day. Reporting currency, fx 1.0.
+    Never raises — a ClickHouse hiccup must not fail the whole write."""
+    hits = fixed_vendors.daily_rows(cfg, day)
+    if not hits:
+        return []
+    fv_type = cfg.get("fixed_vendor_type", "Data and Tools")
+    return [_row(day, "FIXED", h["cost_head"], h["service"], h["cost"],
+                 cfg["report_currency"], 1.0, units=h.get("units"),
+                 type_head=(fv_type, h["cost_head"])) for h in hits]
 
 
 _COLUMNS_CACHE: dict[str, set[str]] = {}
@@ -500,6 +513,14 @@ def backfill(cfg: dict, start: date, end: date) -> dict:
     if exotel_billing.configured(cfg):
         counts["exotel"] = _insert(cfg, _exotel_backfill_rows(cfg, start, end))
 
+    if fixed_vendors.configured(cfg):
+        fv = []
+        d = start
+        while d < end:
+            fv += _fixed_vendor_rows(cfg, d)
+            d += timedelta(days=1)
+        counts["fixed"] = _insert(cfg, fv)
+
     if want in ("aws", "all") and cfg.get("aws_accounts"):
         rows = emit(providers.get("aws").fetch_by_service(cfg, end=end), "AWS", "USD")
         counts["AWS"] = _insert(cfg, rows)
@@ -529,7 +550,8 @@ def write_report(cfg: dict, report: dict) -> None:
         log.info("Cost store not configured — skipping ClickHouse write")
         return
     rows = (_rows_from_report(cfg, report) + _vendor_rows(cfg, report["date"])
-            + _exotel_rows(cfg, report["date"]))
+            + _exotel_rows(cfg, report["date"])
+            + _fixed_vendor_rows(cfg, report["date"]))
     try:
         n = _insert(cfg, rows)
         log.info("Wrote %d cost rows to ClickHouse for %s", n, report["date"])
